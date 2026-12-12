@@ -2712,8 +2712,11 @@ class EosedApp(App):
     def _nudge(self, param_id: int, delta: int) -> None:
         param = p.PARAMETERS[param_id]
         ids = self._current_param_ids
+        preset = self.current_preset
+        voice, link, scope = self._current_scope()
         try:
             with self._bridge_lock:
+                self._restore_scope(preset, voice, link)
                 current = self._live_bridge.get_parameter(param_id)
                 # The device's own 03h/04h range is authoritative over the
                 # static table (this module's standing rule), but it does not
@@ -2740,7 +2743,9 @@ class EosedApp(App):
         # The write landed. A failed read-back must not discard the fact that
         # it did -- see _apply_edit for the same split.
         self._invalidate_write_sensitive_caches()
-        self.call_from_thread(self._record_nudge, param_id, current, target)
+        self.call_from_thread(
+            self._record_nudge, param_id, current, target,
+            voice=voice, link=link, scope=scope)
         try:
             with self._bridge_lock:
                 values = self._live_bridge.get_parameters(ids)
@@ -2755,13 +2760,22 @@ class EosedApp(App):
             self.set_status,
             f"{param.name} = {p.describe_value(param, target)} (was {current})")
 
-    def _record_nudge(self, param_id: int, old: int, new: int) -> None:
+    def _record_nudge(self, param_id: int, old: int, new: int, *,
+                      voice: Optional[int] = None, link: Optional[int] = None,
+                      scope: Optional[str] = None) -> None:
         # Consecutive nudges of the same parameter in the same scope collapse
         # into one undo entry: holding '+' for ten steps is one edit as far
         # as the user is concerned, and ten separate entries would make both
         # the history and 'z' close to useless for it. The entry keeps its
         # ORIGINAL `old`, so undoing it returns to where the run started.
-        voice, link, _scope = self._current_scope()
+        #
+        # voice/link/scope are the selection captured when the nudge was
+        # started, not the live one: the worker may finish after the user has
+        # changed selection, and the entry must describe where the write
+        # actually landed. Omitted (scope None) means "use the current
+        # selection", which is what non-edit callers would expect.
+        if scope is None:
+            voice, link, scope = self._current_scope()
         if self._changes:
             last = self._changes[-1]
             if (last.param_id == param_id and last.voice == voice
@@ -2769,13 +2783,16 @@ class EosedApp(App):
                 self._changes[-1] = replace(last, new=new)
                 self._update_change_indicator()
                 return
-        self._record_change(param_id, old, new)
+        self._record_change(param_id, old, new, voice=voice, link=link, scope=scope)
 
     @work(thread=True)
     def _start_edit(self, param_id: int) -> None:
         param = p.PARAMETERS[param_id]
+        preset = self.current_preset
+        voice, link, _scope = self._current_scope()
         try:
             with self._bridge_lock:
+                self._restore_scope(preset, voice, link)
                 current = self._live_bridge.get_parameter(param_id)
                 rng = self._live_bridge.get_parameter_range(param_id)
         except Exception as exc:
@@ -2816,8 +2833,43 @@ class EosedApp(App):
             return None, self.current_link, f"L{self.current_link + 1}"
         return None, None, "global"
 
-    def _record_change(self, param_id: Optional[int], old: object, new: object) -> None:
-        voice, link, scope = self._current_scope()
+    def _restore_scope(self, preset: Optional[int],
+                       voice: Optional[int], link: Optional[int]) -> None:
+        """Point the device back at the selection an edit was started under.
+
+        The editor protocol is stateful: every GLOBAL/VOICE/LINK read or write
+        applies to whatever PRESET_SELECT -- and, for voice/link fields,
+        VOICE_SELECT/LINK_SELECT -- currently points at. ``select_preset`` can
+        answer straight from ``_preset_overviews`` without sending anything,
+        so the device may still be left on a previously selected preset; a
+        cached voice detail likewise re-selects nothing. Re-select before
+        touching a parameter rather than trusting the device to agree with
+        the UI.
+
+        Caller must hold ``self._bridge_lock``.
+        """
+        if preset is None:
+            return
+        self._live_bridge.set_parameter(_PRESET_SELECT, preset)
+        if voice is not None:
+            # Also resets SAMPLE_ZONE_SELECT (spec: zone selection is reset
+            # by selecting a new voice), which is exactly what voice-only
+            # fields need -- see _load_voice_detail.
+            self._live_bridge.set_parameter(_VOICE_SELECT, voice)
+        elif link is not None:
+            self._live_bridge.set_parameter(_LINK_SELECT, link)
+
+    def _record_change(self, param_id: Optional[int], old: object, new: object, *,
+                       voice: Optional[int] = None, link: Optional[int] = None,
+                       scope: Optional[str] = None) -> None:
+        # The caller may pass the selection captured when the edit started
+        # (see _apply_edit/_nudge): by recording time the live selection can
+        # already be something else, and the undo entry has to name the field
+        # the write actually landed on. A preset rename passes an explicit
+        # global scope -- it has no voice/link field. Omitted (scope None)
+        # means "use the current selection".
+        if scope is None:
+            voice, link, scope = self._current_scope()
         self._changes.append(_Change(param_id, old, new, voice, link, scope))
         self._update_change_indicator()
 
@@ -2954,8 +3006,11 @@ class EosedApp(App):
     @work(thread=True)
     def _apply_edit(self, param_id: int, value: int, old_value: Optional[int] = None) -> None:
         ids = self._current_param_ids
+        preset = self.current_preset
+        voice, link, scope = self._current_scope()
         try:
             with self._bridge_lock:
+                self._restore_scope(preset, voice, link)
                 self._live_bridge.set_parameter(param_id, value)
         except Exception as exc:
             # The write itself failed: the device state is unknown or
@@ -2969,8 +3024,12 @@ class EosedApp(App):
         self._invalidate_write_sensitive_caches()
         if old_value is not None:
             # Recorded on the UI thread so the header counter and the log
-            # stay consistent with each other.
-            self.call_from_thread(self._record_change, param_id, old_value, value)
+            # stay consistent with each other -- with the scope captured
+            # above, not the live one: the selection may have changed while
+            # this worker was in flight.
+            self.call_from_thread(
+                self._record_change, param_id, old_value, value,
+                voice=voice, link=link, scope=scope)
         try:
             with self._bridge_lock:
                 values = self._live_bridge.get_parameters(ids)
@@ -3006,7 +3065,9 @@ class EosedApp(App):
         # selected preset, and a sample's name is not part of it (a sample is
         # shared by every preset that plays it).
         if self.bank == "preset" and number == self.current_preset:
-            self._record_change(None, previous, name)
+            # A preset rename has no voice/link scope, whatever view the
+            # rename was issued from.
+            self._record_change(None, previous, name, scope="global")
         self._apply_rename(self.bank, number, name)
 
     @work(thread=True)

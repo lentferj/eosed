@@ -2607,6 +2607,173 @@ async def test_nudge_ignores_rows_that_are_not_parameters():
         assert app._changes == []  # no crash, nothing recorded
 
 
+class _ScopedGlobalBridge(DemoBridge):
+    """Parameter 0 is stored per PRESET_SELECT, so a write that lands on the
+    wrong preset is visible as data, not just as a call log."""
+
+    def __init__(self):
+        super().__init__()
+        self.selected = 0
+        self.globals = {0: 0, 1: 0}
+        self.writes = []
+
+    def set_parameter(self, param_id, value):
+        if param_id == p.lookup("PRESET_SELECT").id:
+            self.selected = value
+        elif param_id == 0:
+            self.globals[self.selected] = value
+            self.writes.append((self.selected, param_id, value))
+        super().set_parameter(param_id, value)
+
+    def get_parameter(self, param_id, *, timeout=None):
+        if param_id == 0:
+            return self.globals[self.selected]
+        return super().get_parameter(param_id, timeout=timeout)
+
+    def get_parameters(self, param_ids, *, timeout=None):
+        return {pid: self.get_parameter(pid, timeout=timeout) for pid in param_ids}
+
+
+async def _select_preset_and_wait(pilot, app, row):
+    await _select_preset(pilot, app, row=row)
+    assert await _wait_for(pilot, lambda: app.current_preset in app._preset_overviews)
+
+
+async def test_edit_after_cached_reselection_writes_to_the_selected_preset():
+    # select_preset can answer from _preset_overviews without any MIDI, so the
+    # device selector stays on the preset that was selected before. An edit
+    # must re-select its own preset rather than landing on that one.
+    bridge = _ScopedGlobalBridge()
+    app = EosedApp(bridge, allow_write=True, demo=True)
+    async with app.run_test() as pilot:
+        await _select_preset_and_wait(pilot, app, 0)
+        await _select_preset_and_wait(pilot, app, 1)
+        await _select_preset_and_wait(pilot, app, 0)
+        assert bridge.selected == 1  # cached re-select sent nothing
+
+        await _edit_param(pilot, app, 0, "5")
+        assert await _wait_for(pilot, lambda: bridge.writes)
+        assert bridge.writes == [(0, 0, 5)]
+        assert bridge.globals == {0: 5, 1: 0}
+
+
+async def test_nudge_after_cached_reselection_writes_to_the_selected_preset():
+    bridge = _ScopedGlobalBridge()
+    app = EosedApp(bridge, allow_write=True, demo=True)
+    async with app.run_test() as pilot:
+        await _select_preset_and_wait(pilot, app, 0)
+        await _select_preset_and_wait(pilot, app, 1)
+        await _select_preset_and_wait(pilot, app, 0)
+        assert bridge.selected == 1
+
+        params = app.query_one("#params")
+        await _wait_for(pilot, lambda: params.row_count)
+        await pilot.click("#params")
+        params.move_cursor(row=0)
+        await pilot.press("+")
+        assert await _wait_for(pilot, lambda: bridge.writes)
+        assert bridge.writes == [(0, 0, 1)]
+        assert bridge.globals == {0: 1, 1: 0}
+
+
+class _ScopedVoiceBridge(DemoBridge):
+    """VOICE_SELECT-scoped variant: the tracked voice parameter is stored per
+    (preset, voice), so a write under the wrong selection is visible."""
+
+    TRACKED = _VOICE_PARAM_IDS[0]
+
+    def __init__(self):
+        super().__init__()
+        self.selected_preset = 0
+        self.selected_voice = 0
+        self.values = {(0, 0): 0, (1, 0): 0}
+        self.writes = []
+
+    def set_parameter(self, param_id, value):
+        if param_id == p.lookup("PRESET_SELECT").id:
+            self.selected_preset = value
+        elif param_id == p.lookup("VOICE_SELECT").id:
+            self.selected_voice = value
+        elif param_id == self.TRACKED:
+            self.values[(self.selected_preset, self.selected_voice)] = value
+            self.writes.append((self.selected_preset, self.selected_voice, param_id, value))
+        super().set_parameter(param_id, value)
+
+    def get_parameter(self, param_id, *, timeout=None):
+        if param_id == self.TRACKED:
+            return self.values.get((self.selected_preset, self.selected_voice), 0)
+        return super().get_parameter(param_id, timeout=timeout)
+
+    def get_parameters(self, param_ids, *, timeout=None):
+        return {pid: self.get_parameter(pid, timeout=timeout) for pid in param_ids}
+
+
+async def test_voice_scoped_edit_after_cached_reselection_restores_the_voice():
+    # A cached voice detail re-selects nothing at all, so both PRESET_SELECT
+    # and VOICE_SELECT may still point somewhere else when the edit starts.
+    bridge = _ScopedVoiceBridge()
+    app = EosedApp(bridge, allow_write=True, demo=True)
+    async with app.run_test() as pilot:
+        await _select_preset_and_wait(pilot, app, 0)
+        # Simulate a full-depth cache-all having filled this voice's detail:
+        # _load_voice_detail then serves it with no MIDI at all.
+        app._voice_details[(0, 0)] = ([], dict.fromkeys(_VOICE_PARAM_IDS, 0))
+        await _select_voice(pilot, app)
+        assert await _wait_for(pilot, lambda: app._current_param_label == "voice V1")
+
+        await _select_preset_and_wait(pilot, app, 1)
+        await _select_preset_and_wait(pilot, app, 0)
+        assert bridge.selected_preset == 1
+        await _select_voice(pilot, app)
+        assert await _wait_for(pilot, lambda: app._current_param_label == "voice V1")
+
+        await _edit_param(pilot, app, 0, "5")
+        assert await _wait_for(pilot, lambda: bridge.writes)
+        assert bridge.writes == [(0, 0, _ScopedVoiceBridge.TRACKED, 5)]
+        assert bridge.values[(0, 0)] == 5
+
+
+class _SelectionChangesDuringWrite(_ScopedVoiceBridge):
+    """Flips the app out of the voice view while the tracked write runs --
+    the worker-completion-vs-selection-change race, made deterministic."""
+
+    def __init__(self):
+        super().__init__()
+        self.on_tracked_write = None
+
+    def set_parameter(self, param_id, value):
+        super().set_parameter(param_id, value)
+        if param_id == self.TRACKED and self.on_tracked_write is not None:
+            callback, self.on_tracked_write = self.on_tracked_write, None
+            callback()
+
+
+async def test_change_records_the_scope_the_edit_started_under():
+    # The worker can finish after the user has already left the voice view.
+    # The log entry must name the field the write actually landed on, not
+    # whatever happens to be selected when the entry is recorded -- 'z'/'Z'
+    # replay each entry under its own recorded voice/link.
+    bridge = _SelectionChangesDuringWrite()
+    app = EosedApp(bridge, allow_write=True, demo=True)
+    async with app.run_test() as pilot:
+        await _select_preset_and_wait(pilot, app, 0)
+        app._voice_details[(0, 0)] = ([], dict.fromkeys(_VOICE_PARAM_IDS, 0))
+        await _select_voice(pilot, app)
+        assert await _wait_for(pilot, lambda: app._current_param_label == "voice V1")
+
+        def leave_voice_scope():
+            app.current_voice = None
+            app.current_link = None
+
+        bridge.on_tracked_write = leave_voice_scope
+        await _edit_param(pilot, app, 0, "5")
+        assert await _wait_for(pilot, lambda: len(app._changes) == 1)
+        change = app._changes[0]
+        assert (change.voice, change.link, change.scope) == (0, None, "V1")
+        # ... and that is exactly where the write went.
+        assert bridge.writes == [(0, 0, bridge.TRACKED, 5)]
+
+
 class _ReadBackFailsBridge(DemoBridge):
     """Accepts the write, then fails the read-back -- a dropped reply, not a
     failed write. Flips only once parameter 0 has actually been written."""
