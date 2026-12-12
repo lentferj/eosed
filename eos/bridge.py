@@ -200,10 +200,69 @@ def load_send_pc_on_preset_select(path: str = DEFAULT_CONFIG_PATH) -> Optional[b
     return config_mod.load_send_pc_on_preset_select(path)
 
 
-def _try_port_pair(send_name: str, recv_name: str, timeout: float) -> Optional[bytes]:
-    """Probe exactly one send/receive port pair for an E-mu Device Inquiry
-    reply. Returns the raw reply bytes, or None if either port no longer
-    exists or nothing valid replies within ``timeout``."""
+def _is_inquiry_reply(data: Any) -> bool:
+    return (len(data) >= 15 and data[0] == 0xF0 and data[1] == 0x7E
+            and data[3] == 0x06 and data[4] == 0x02
+            and data[5] == m.MANUFACTURER_ID)
+
+
+def _select_inquiry_reply(seen: List[Tuple[str, bytes]], *,
+                          device_id: Optional[int]) -> Optional[m.DeviceInquiryReply]:
+    by_id: Dict[int, Tuple[str, m.DeviceInquiryReply]] = {}
+    for port_name, data in seen:
+        try:
+            reply = m.parse_device_inquiry_reply(data)
+        except Exception:  # noqa: S112 -- malformed reply is noise
+            continue
+        by_id.setdefault(reply.device_id, (port_name, reply))
+    if not by_id:
+        return None
+    if device_id is not None:
+        return by_id[device_id][1] if device_id in by_id else None
+    if len(by_id) > 1:
+        raise AmbiguousDevice(sorted(
+            (did, rep.model or f"member {rep.member_code}", port_name)
+            for did, (port_name, rep) in by_id.items()))
+    return next(iter(by_id.values()))[1]
+
+
+def _collect_inquiry_replies(listener: Any, recv_name: str,
+                             timeout: float) -> List[Tuple[str, bytes]]:
+    seen: List[Tuple[str, bytes]] = []
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        for _ in range(_MAX_INQUIRY_DRAIN):
+            message = listener.get_message()
+            if message is None:
+                break
+            data = message[0]
+            if _is_inquiry_reply(data) and len(seen) < _MAX_INQUIRY_REPLIES:
+                seen.append((recv_name, bytes(data)))
+        if len(seen) >= _MAX_INQUIRY_REPLIES:
+            break
+        time.sleep(0.005)
+    for _ in range(_MAX_INQUIRY_DRAIN):
+        if len(seen) >= _MAX_INQUIRY_REPLIES:
+            break
+        message = listener.get_message()
+        if message is None:
+            break
+        data = message[0]
+        if _is_inquiry_reply(data):
+            seen.append((recv_name, bytes(data)))
+    return seen
+
+
+def _try_port_pair(send_name: str, recv_name: str, timeout: float, *,
+                   device_id: Optional[int] = None) -> Optional[m.DeviceInquiryReply]:
+    """Probe one cached send/receive port pair for E-mu Device Inquiry replies.
+
+    Collects every reply in the window (not just the first) so a cached pair
+    that can hear two machines is subject to the same ambiguity rule as a
+    cold sweep. Returns the selected reply, or None if the ports are missing
+    or no valid reply arrived. Raises AmbiguousDevice when several distinct
+    device ids answer and no device_id was requested.
+    """
     request = m.build_device_inquiry_request(device_id=m.BROADCAST_DEVICE_ID)
 
     out = None
@@ -225,17 +284,12 @@ def _try_port_pair(send_name: str, recv_name: str, timeout: float) -> Optional[b
             pass
 
         out.send_message(list(request))
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            message = listener.get_message()
-            if message is not None:
-                data = message[0]
-                if (len(data) >= 15 and data[0] == 0xF0 and data[1] == 0x7E
-                        and data[3] == 0x06 and data[4] == 0x02
-                        and data[5] == m.MANUFACTURER_ID):
-                    return bytes(data)
-            time.sleep(0.005)
-        return None
+        seen = _collect_inquiry_replies(listener, recv_name, timeout)
+        if not seen:
+            return None
+        return _select_inquiry_reply(seen, device_id=device_id)
+    except AmbiguousDevice:
+        raise
     except Exception:
         return None
     finally:
@@ -603,17 +657,12 @@ class EosBridge:
                 cached_send, cached_recv = cached
                 if on_try is not None:
                     on_try(f"{cached_send} (cached)")
-                data = _try_port_pair(cached_send, cached_recv, timeout)
-                if data is not None:
-                    reply = m.parse_device_inquiry_reply(data)
-                    # A cached pair that answers with the *wrong* device falls
-                    # through to the sweep: the cache remembers ports, and on a
-                    # multi-device setup the machine behind a port can change.
-                    if device_id is None or reply.device_id == device_id:
-                        bridge = cls._connect(cached_send, cached_recv, reply, gap=gap,
-                                             write_gap=write_gap, timeout=timeout)
-                        save_last_ports(cached_send, cached_recv, config_path)
-                        return bridge
+                reply = _try_port_pair(cached_send, cached_recv, timeout, device_id=device_id)
+                if reply is not None:
+                    bridge = cls._connect(cached_send, cached_recv, reply, gap=gap,
+                                         write_gap=write_gap, timeout=timeout)
+                    save_last_ports(cached_send, cached_recv, config_path)
+                    return bridge
 
         request = m.build_device_inquiry_request(device_id=m.BROADCAST_DEVICE_ID)
 
@@ -632,7 +681,7 @@ class EosBridge:
                 if port is not None:
                     _delete_quiet(port)
 
-        def collect_replies(into: List[Tuple[str, bytes]]) -> None:
+        def collect_replies(into: List[Tuple[str, str, bytes]], send_port: str) -> None:
             """Drain every listener, appending each Device Inquiry reply seen.
 
             Collects rather than returning the first: two machines on one wire
@@ -652,13 +701,12 @@ class EosBridge:
                     if message is None:
                         break
                     data = message[0]
-                    if (len(data) >= 15 and data[0] == 0xF0 and data[1] == 0x7E
-                            and data[3] == 0x06 and data[4] == 0x02
-                            and data[5] == m.MANUFACTURER_ID):
+                    if _is_inquiry_reply(data):
                         if len(into) >= _MAX_INQUIRY_REPLIES:
                             return
-                        into.append((name, bytes(data)))
+                        into.append((send_port, name, bytes(data)))
 
+        seen: List[Tuple[str, str, bytes]] = []
         try:
             for index, out_name in enumerate(out_names):
                 if on_try is not None:
@@ -671,7 +719,6 @@ class EosBridge:
                     if out is not None:
                         _delete_quiet(out)
                     continue
-                seen: List[Tuple[str, bytes]] = []
                 try:
                     for _, port in listeners:  # flush stale input
                         while port.get_message() is not None:
@@ -682,54 +729,59 @@ class EosBridge:
                     # need to know about it.
                     deadline = time.time() + timeout
                     while time.time() < deadline:
-                        collect_replies(seen)
+                        collect_replies(seen, out_name)
                         time.sleep(0.005)
-                    collect_replies(seen)
+                    collect_replies(seen, out_name)
                 finally:
                     out.close_port()
                     _delete_quiet(out)
-                if not seen:
+            if not seen:
+                raise RuntimeError(
+                    f"auto-probe: no EOS device answered a Device Inquiry on any of "
+                    f"{len(out_names)} output ports (listened on {len(listeners)})."
+                )
+
+            # Key by device id: the same machine heard on two input ports
+            # (or in reply to probes on different output ports) is one
+            # device, not two. Two machines sharing an id are byte-identical
+            # on the wire and collapse here too — that case is undetectable
+            # and is a protocol violation by the user.
+            by_id: Dict[int, Tuple[str, str, m.DeviceInquiryReply]] = {}
+            for send_name, recv_name, data in seen:
+                try:
+                    reply = m.parse_device_inquiry_reply(data)
+                except Exception:  # noqa: S112 -- a malformed reply in a broadcast sweep is routine noise, not worth logging per port
                     continue
+                by_id.setdefault(reply.device_id, (send_name, recv_name, reply))
+            if not by_id:
+                raise RuntimeError(
+                    f"auto-probe: no EOS device answered a Device Inquiry on any of "
+                    f"{len(out_names)} output ports (listened on {len(listeners)})."
+                )
 
-                # Key by device id: the same machine heard on two input ports
-                # is one device, not two. Two machines sharing an id are
-                # byte-identical on the wire and collapse here too — that case
-                # is undetectable and is a protocol violation by the user.
-                by_id: Dict[int, Tuple[str, m.DeviceInquiryReply]] = {}
-                for recv_name, data in seen:
-                    try:
-                        reply = m.parse_device_inquiry_reply(data)
-                    except Exception:  # noqa: S112 -- a malformed reply in a broadcast sweep is routine noise, not worth logging per port
-                        continue
-                    by_id.setdefault(reply.device_id, (recv_name, reply))
-                if not by_id:
-                    continue
+            if device_id is not None:
+                if device_id not in by_id:
+                    raise RuntimeError(
+                        f"auto-probe: no EOS device answered a Device Inquiry on any of "
+                        f"{len(out_names)} output ports (listened on {len(listeners)})."
+                    )
+                send_name, recv_name, reply = by_id[device_id]
+            elif len(by_id) > 1:
+                raise AmbiguousDevice(sorted(
+                    (did, rep.model or f"member {rep.member_code}", recv_name)
+                    for did, (_send_name, recv_name, rep) in by_id.items()))
+            else:
+                send_name, recv_name, reply = next(iter(by_id.values()))
 
-                if device_id is not None:
-                    if device_id not in by_id:
-                        continue          # not the one we want; keep sweeping
-                    recv_name, reply = by_id[device_id]
-                elif len(by_id) > 1:
-                    raise AmbiguousDevice(sorted(
-                        (did, rep.model or f"member {rep.member_code}", port_name)
-                        for did, (port_name, rep) in by_id.items()))
-                else:
-                    recv_name, reply = next(iter(by_id.values()))
-
-                bridge = cls._connect(out_name, recv_name, reply, gap=gap,
-                                 write_gap=write_gap, timeout=timeout)
-                if config_path is not None:
-                    save_last_ports(out_name, recv_name, config_path)
-                return bridge
+            bridge = cls._connect(send_name, recv_name, reply, gap=gap,
+                                  write_gap=write_gap, timeout=timeout)
+            if config_path is not None:
+                save_last_ports(send_name, recv_name, config_path)
+            return bridge
         finally:
             for _, port in listeners:
                 port.close_port()
                 _delete_quiet(port)
-
-        raise RuntimeError(
-            f"auto-probe: no EOS device answered a Device Inquiry on any of "
-            f"{len(out_names)} output ports (listened on {len(listeners)})."
-        )
 
     @classmethod
     def _connect(cls, send_name: str, recv_name: str, reply: m.DeviceInquiryReply, *,

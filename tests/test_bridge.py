@@ -626,7 +626,10 @@ def test_autodetect_falls_back_to_full_sweep_when_cache_is_stale(monkeypatch, tm
     assert tried == ["Nonexistent Port (cached)", "Silent Port", "EOS Answering Port"]
     assert bridge.inquiry.model == "E4XT"
     # the stale cache must have been overwritten with the pair that actually worked
-    assert bridge_mod.load_last_ports(config_path) == ("EOS Answering Port", "EOS Answering Port")
+    assert bridge_mod.load_last_ports(config_path) == (
+        "EOS Answering Port",
+        "EOS Answering Port",
+    )
 
 
 def test_autodetect_saves_cache_on_first_success(monkeypatch, tmp_path):
@@ -636,7 +639,10 @@ def test_autodetect_saves_cache_on_first_success(monkeypatch, tmp_path):
     assert bridge_mod.load_last_ports(config_path) is None  # nothing cached yet
 
     EosBridge.autodetect(timeout=0.5, config_path=config_path)
-    assert bridge_mod.load_last_ports(config_path) == ("EOS Answering Port", "EOS Answering Port")
+    assert bridge_mod.load_last_ports(config_path) == (
+        "EOS Answering Port",
+        "EOS Answering Port",
+    )
 
 
 def test_autodetect_config_path_none_disables_caching(monkeypatch, tmp_path):
@@ -645,6 +651,145 @@ def test_autodetect_config_path_none_disables_caching(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)  # would write to CWD's config.toml if caching were on
     EosBridge.autodetect(timeout=0.5, config_path=None)
     assert not (tmp_path / "config.toml").exists()
+
+
+def _multi_device_rtmidi(*, out_ports, in_ports, replies_for_out_index):  # noqa: C901 -- test fixture: small fake rtmidi with two port classes
+    """Fake rtmidi where probing an output port enqueues scripted inquiry replies."""
+    pending: list = []
+
+    class InPort:
+        PORTS = list(in_ports)
+
+        def __init__(self, queue_size_limit=None):
+            self.index = None
+
+        def get_ports(self):
+            return list(self.PORTS)
+
+        def open_port(self, index):
+            self.index = index
+
+        def ignore_types(self, **kwargs):
+            pass
+
+        def get_message(self):
+            return (pending.pop(0), 0.0) if pending else None
+
+        def close_port(self):
+            pass
+
+        def delete(self):
+            pass
+
+    class OutPort:
+        PORTS = list(out_ports)
+
+        def __init__(self):
+            self.index = None
+
+        def get_ports(self):
+            return list(self.PORTS)
+
+        def open_port(self, index):
+            self.index = index
+
+        def send_message(self, message):
+            pending.extend(replies_for_out_index.get(self.index, []))
+
+        def close_port(self):
+            pass
+
+        def delete(self):
+            pass
+
+    class Fake:
+        MidiIn = InPort
+        MidiOut = OutPort
+
+    return Fake
+
+
+def test_autodetect_raises_when_two_output_ports_answer_with_different_ids(monkeypatch):
+    """Two machines on different output ports must not be silently mis-bound."""
+    fake = _multi_device_rtmidi(
+        out_ports=["OutA", "OutB"],
+        in_ports=["InA"],
+        replies_for_out_index={
+            0: [_inquiry_reply(device_id=3, member=(0x04, 0x05))],
+            1: [_inquiry_reply(device_id=7, member=(0x04, 0x06))],
+        },
+    )
+    _fake_rtmidi(monkeypatch, fake)
+
+    with pytest.raises(bridge_mod.AmbiguousDevice) as exc:
+        EosBridge.autodetect(timeout=0.05, config_path=None)
+    msg = str(exc.value)
+    assert "device id 3" in msg
+    assert "device id 7" in msg
+
+
+def test_autodetect_cached_pair_two_distinct_ids_raises_ambiguous(monkeypatch, tmp_path):
+    """A cached pair that hears two different ids must not silently bind."""
+    fake = _multi_device_rtmidi(
+        out_ports=["OutA"],
+        in_ports=["InA"],
+        replies_for_out_index={
+            0: [
+                _inquiry_reply(device_id=3, member=(0x04, 0x05)),
+                _inquiry_reply(device_id=7, member=(0x04, 0x06)),
+            ],
+        },
+    )
+    _fake_rtmidi(monkeypatch, fake)
+    config_path = str(tmp_path / "config.toml")
+    bridge_mod.save_last_ports("OutA", "InA", config_path)
+
+    with pytest.raises(bridge_mod.AmbiguousDevice) as exc:
+        EosBridge.autodetect(timeout=0.05, config_path=config_path)
+    msg = str(exc.value)
+    assert "device id 3" in msg
+    assert "device id 7" in msg
+
+
+def test_autodetect_cached_pair_same_id_twice_connects_normally(monkeypatch, tmp_path):
+    """The same device heard twice on a cached pair is one device, not ambiguity."""
+    fake = _multi_device_rtmidi(
+        out_ports=["OutA"],
+        in_ports=["InA"],
+        replies_for_out_index={
+            0: [
+                _inquiry_reply(device_id=5, member=(0x04, 0x05)),
+                _inquiry_reply(device_id=5, member=(0x04, 0x05)),
+            ],
+        },
+    )
+    _fake_rtmidi(monkeypatch, fake)
+    config_path = str(tmp_path / "config.toml")
+    bridge_mod.save_last_ports("OutA", "InA", config_path)
+
+    tried = []
+    bridge = EosBridge.autodetect(timeout=0.05, on_try=tried.append, config_path=config_path)
+    assert tried == ["OutA (cached)"]
+    assert bridge.inquiry is not None
+    assert bridge.inquiry.device_id == 5
+
+
+def test_autodetect_device_id_selects_among_several(monkeypatch):
+    """A requested device_id picks the matching device among several replies."""
+    fake = _multi_device_rtmidi(
+        out_ports=["OutA", "OutB"],
+        in_ports=["InA"],
+        replies_for_out_index={
+            0: [_inquiry_reply(device_id=3, member=(0x04, 0x05))],
+            1: [_inquiry_reply(device_id=7, member=(0x04, 0x06))],
+        },
+    )
+    _fake_rtmidi(monkeypatch, fake)
+
+    bridge = EosBridge.autodetect(timeout=0.05, device_id=7, config_path=None)
+    assert bridge.inquiry is not None
+    assert bridge.inquiry.device_id == 7
+    assert bridge.description.startswith("auto:OutB -> InA")
 
 
 # --- high-level operations against a scripted fake device -----------------
@@ -1148,7 +1293,10 @@ def test_dump_preset_old_retries_on_checksum_failure():
         _, command, _ = m.parse_frame(frame)
         if command == m.Command.PRESET_DUMP_REQUEST:
             # queue the header *and* an initially-corrupt first data packet
-            return [m.OldDumpHeader(byte_count=len(payload)).encode(), _corrupt(good_data)]
+            return [
+                m.OldDumpHeader(byte_count=len(payload)).encode(),
+                _corrupt(good_data),
+            ]
         if command == m.Command.NAK:
             return good_data  # resend correctly on retry
         return None
@@ -1170,7 +1318,10 @@ def test_dump_preset_old_gives_up_after_max_retries():
     def handler(frame):
         _, command, _ = m.parse_frame(frame)
         if command == m.Command.PRESET_DUMP_REQUEST:
-            return [m.OldDumpHeader(byte_count=len(payload)).encode(), _corrupt(good_data)]
+            return [
+                m.OldDumpHeader(byte_count=len(payload)).encode(),
+                _corrupt(good_data),
+            ]
         if command == m.Command.NAK:
             return _corrupt(good_data)  # always corrupt -> permanent failure
         return None
