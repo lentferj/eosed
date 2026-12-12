@@ -539,7 +539,8 @@ class PanelScreen(ModalScreen):
     def __init__(self, *, allow_write: bool, device_id: int,
                  send: Optional[Callable[[List[int]], Any]] = None,
                  bitmap: Optional[lcd_mod.Bitmap] = None,
-                 poll: Optional[Callable[[], Optional[lcd_mod.Bitmap]]] = None):
+                 poll: Optional[Callable[[], Optional[lcd_mod.Bitmap]]] = None,
+                 poll_full: Optional[Callable[[], Optional[lcd_mod.Bitmap]]] = None):
         super().__init__()
         self.allow_write = allow_write
         self.device_id = device_id
@@ -554,7 +555,10 @@ class PanelScreen(ModalScreen):
         # caller because it needs the MIDI input port, which this screen
         # deliberately does not.
         self._poll = poll
+        self._poll_full = poll_full
         self._polling = False
+        self._polling_full = False
+        self._forced_pending = False
         self.render_mode = "quadrant"
 
     def compose(self) -> ComposeResult:
@@ -568,38 +572,64 @@ class PanelScreen(ModalScreen):
         if self._poll is not None:
             self.set_interval(self.POLL_SECONDS, self._tick)
 
-    def _tick(self) -> None:
+    def _start_poll(self, full: bool = False) -> None:
         # One poll in flight at a time. A 52h round trip is ~70ms but an
         # escalation to 51h is ~716ms (§33b), and overlapping requests would
-        # interleave two conversations on one wire.
-        if self._polling or self._poll is None:
+        # interleave two conversations on one wire. A forced refresh that
+        # arrives while one is running is remembered here and started once
+        # the in-flight one finishes (see _kick_pending), so the two never
+        # overlap.
+        if self._polling:
             return
         self._polling = True
+        self._polling_full = full
         self._poll_worker()
+
+    def _kick_pending(self) -> None:
+        if self._forced_pending and not self._polling:
+            self._forced_pending = False
+            self._start_poll(full=True)
+
+    def _tick(self) -> None:
+        if self._poll is None and self._poll_full is None:
+            return
+        if self._polling:
+            return
+        if self._forced_pending:
+            self._forced_pending = False
+            self._start_poll(full=True)
+        else:
+            self._start_poll(full=False)
 
     @work(thread=True)
     def _poll_worker(self) -> None:
         # Re-checked here, not just in _tick: the attribute can change
         # between the guard and the worker starting.
-        poll = self._poll
+        full = self._polling_full
+        poll = self._poll_full if full else self._poll
         if poll is None:
+            self.app.call_from_thread(self._poll_done, None, full)
             return
         try:
             bitmap = poll()
         except Exception as exc:                      # a dead port must not kill the UI
             self.app.call_from_thread(self._poll_failed, str(exc))
             return
-        self.app.call_from_thread(self._poll_done, bitmap)
+        self.app.call_from_thread(self._poll_done, bitmap, full)
 
-    def _poll_done(self, bitmap: Optional[lcd_mod.Bitmap]) -> None:
+    def _poll_done(self, bitmap: Optional[lcd_mod.Bitmap], full: bool = False) -> None:
         self._polling = False
+        self._polling_full = False
         if bitmap is not None:
             self.bitmap = bitmap
             self._refresh()
+        self._kick_pending()
 
     def _poll_failed(self, message: str) -> None:
         self._polling = False
+        self._polling_full = False
         self._refresh(f"screen poll failed: {message}")
+        self._kick_pending()
 
     def action_cycle_render(self) -> None:
         """`ctrl+g` -- quadrant -> half-block -> braille.
@@ -623,11 +653,21 @@ class PanelScreen(ModalScreen):
         Every automatic refresh scheme eventually disagrees with reality; this
         is the way to say "just ask again" without restarting anything.
         """
-        if self._poll is None:
+        if self._poll is None and self._poll_full is None:
             self._refresh("no device connected — nothing to refresh")
             return
+        if self._poll_full is None:
+            # No full-screen source on this screen: do not claim to have
+            # forced one. The ordinary (0x52) poll is left to its own
+            # schedule rather than being mislabelled as a full request.
+            self._refresh("full-screen request is not available on this screen source")
+            return
+        if self._polling:
+            self._forced_pending = True
+            self._refresh("full screen queued — waiting for current poll")
+            return
         self._refresh("forcing a full screen ...")
-        self._tick()
+        self._start_poll(full=True)
 
     def _refresh(self, status: str = "") -> None:
         if status:

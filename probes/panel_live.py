@@ -131,7 +131,8 @@ class LivePanel(App):
     def on_mount(self) -> None:
         screen = PanelScreen(
             allow_write=self.allow_write, device_id=self.link.device_id,
-            send=self.link.send, bitmap=self.link.full(), poll=self.link.poll)
+            send=self.link.send, bitmap=self.link.full(), poll=self.link.poll,
+            poll_full=self.link.full)
         screen.render_mode = self.mode
         # Quit when the panel is dismissed. In eosed proper, escape returns to
         # the main view; here the panel *is* the application, so dismissing it

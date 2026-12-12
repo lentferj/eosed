@@ -3057,6 +3057,26 @@ async def test_front_panel_does_not_deadlock_during_a_sweep():
         app._bridge_lock.release()
 
 
+def test_panel_poll_full_transmits_request_screen_command_byte():
+    recorded = []
+
+    class FakeBridge:
+        device_id = 0x05
+
+        def send_and_receive(self, data, timeout=None):
+            recorded.append(list(data))
+            # A decodable 50h frame reply (request_screen's expected answer).
+            return [0xF0, 0x18, 0x7F, 0x05, 0x7A, 0x50] + [0] * 2300 + [0xF7]
+
+    app = EosedApp(DemoBridge(), allow_write=True, demo=False)
+    app._require_eos_bridge = FakeBridge
+
+    app._panel_poll_full()
+
+    assert recorded, "forced poll did not transmit"
+    assert recorded[0][5] == 0x51
+
+
 async def test_panel_session_open_failure_keeps_exception_text():
     class FakeBridge:
         device_id = 0x05

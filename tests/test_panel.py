@@ -8,6 +8,9 @@
 # matters more here than elsewhere: this is the one screen whose whole purpose
 # is transmitting on an undocumented protocol.
 
+import asyncio
+import threading
+
 import pytest
 
 from eos import panel as pp
@@ -698,3 +701,106 @@ def test_the_wheel_has_keys_that_need_no_modifier_on_any_layout():
         assert key in WHEEL, f"{key} should turn the wheel"
     assert WHEEL["pageup"] > 0 > WHEEL["pagedown"]
     assert abs(WHEEL["home"]) == abs(WHEEL["end"]) == 10
+
+
+async def test_ctrl_r_invokes_full_screen_path_not_delta():
+    full_calls = []
+    delta_calls = []
+
+    def poll():
+        delta_calls.append(1)
+
+    def poll_full():
+        full_calls.append(1)
+
+    from textual.app import App
+
+    class Host(App):
+        def on_mount(self):
+            screen = PanelScreen(
+                allow_write=True,
+                device_id=0x05,
+                send=lambda f: None,
+                poll=poll,
+                poll_full=poll_full,
+            )
+            screen.POLL_SECONDS = 10
+            self.push_screen(screen)
+
+    app = Host()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press("ctrl+r")
+        await pilot.pause()
+        for _ in range(50):
+            await pilot.pause(0.05)
+            if full_calls:
+                break
+        assert len(full_calls) == 1, full_calls
+        assert len(delta_calls) == 0, delta_calls
+
+
+async def test_forced_refresh_while_poll_in_flight_is_serialized():
+    started, release = threading.Event(), threading.Event()
+    calls = []
+
+    def poll():
+        calls.append("delta-start")
+        started.set()
+        release.wait()
+        calls.append("delta-end")
+
+    def poll_full():
+        calls.append("full")
+
+    from textual.app import App
+
+    class Host(App):
+        def on_mount(self):
+            screen = PanelScreen(
+                allow_write=True,
+                device_id=0x05,
+                send=lambda f: None,
+                poll=poll,
+                poll_full=poll_full,
+            )
+            screen.POLL_SECONDS = 0.05
+            self.push_screen(screen)
+
+    app = Host()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await asyncio.to_thread(started.wait, 5.0)
+        await pilot.pause()
+        await pilot.press("ctrl+r")
+        await pilot.pause()
+        assert "full" not in calls
+        release.set()
+        for _ in range(100):
+            await pilot.pause(0.05)
+            if "full" in calls:
+                break
+        assert calls[:3] == ["delta-start", "delta-end", "full"], calls
+
+
+async def test_force_refresh_without_poll_full_refuses_clearly():
+    delta_calls = []
+
+    def poll():
+        delta_calls.append(1)
+
+    from textual.app import App
+
+    class Host(App):
+        def on_mount(self):
+            screen = PanelScreen(allow_write=True, device_id=0x05, send=lambda f: None, poll=poll)
+            screen.POLL_SECONDS = 10
+            self.push_screen(screen)
+
+    app = Host()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press("ctrl+r")
+        await pilot.pause()
+        assert "full-screen request is not available" in app.screen.last_status
+        assert delta_calls == []

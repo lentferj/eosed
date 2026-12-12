@@ -3109,6 +3109,7 @@ class EosedApp(App):
         """
         send = None
         poll = None
+        poll_full = None
         device_id = m.DEFAULT_DEVICE_ID
         session_result: Optional[str] = None
         if self.bridge is not None and not self.demo:
@@ -3135,9 +3136,11 @@ class EosedApp(App):
                     finally:
                         self._bridge_lock.release()
             poll = self._panel_poll
+            poll_full = self._panel_poll_full
             session_result = self._open_panel_session(device_id)
         screen = PanelScreen(allow_write=self.allow_write,
-                             device_id=device_id, send=send, poll=poll)
+                             device_id=device_id, send=send, poll=poll,
+                             poll_full=poll_full)
         screen.render_mode = self.panel_render
         if session_result is not None and getattr(self.bridge, "midi_out", None) is not None:
             if session_result == "busy":
@@ -3218,6 +3221,23 @@ class EosedApp(App):
         # status line, which is the whole point -- a blanket except here hid
         # the reason the pane stayed empty, which is exactly the fault the
         # config bug (§23) was about.
+
+    def _panel_poll_full(self) -> Optional[lcd_mod.Bitmap]:
+        """Forced full-screen request (0x51), bypassing the 0x52 delta."""
+        if self.bridge is None or self.demo:
+            return None
+        bridge = self._require_eos_bridge()
+        device_id = bridge.device_id
+        if not self._bridge_lock.acquire(blocking=False):
+            return None
+        try:
+            full = list(bridge.send_and_receive(
+                bytes(panel_proto.request_screen(device_id)), timeout=3.0))
+            return lcd_mod.decode_display(full)
+        except TimeoutError:
+            return None
+        finally:
+            self._bridge_lock.release()
 
     def action_master(self) -> None:
         self.push_screen(MasterScreen(self.current_preset), self._on_master_result)
