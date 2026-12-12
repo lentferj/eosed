@@ -15,18 +15,21 @@ repos:
       # ruff format re-explodes those signatures onto one line -- which moves
       # the trailing `# noqa` off the `def` it was suppressing, so ruff check
       # then reports C901 and RUF100 "unused noqa" against a file that is
-      # correct. The two tools disagree, and the lint findings are real ones
-      # that the suppressions were written to answer.
+      # correct. eosed/panel.py has the same shape: formatting it moves
+      # render_panel's C901 suppression off the `def` the same way. probes/
+      # is excluded from lint altogether by pyproject.toml's extend-exclude,
+      # so applying the formatter there would enforce a style the lint gate
+      # does not check.
       #
-      # Reproduced against HEAD, not assumed: formatting the unmodified file
-      # produces the same two errors. Running the hook on eos/bridge.py or
+      # Reproduced against HEAD, not assumed: formatting those unmodified
+      # files produces the same errors. Running the hook on eos/bridge.py or
       # eosed/app.py rewrites 500-800 lines to trigger it.
       #
       # It still applies to any OTHER file a commit touches, which is where
       # it is useful -- the new modules here are formatter-clean, and a
       # commit that adds one should not add a second style.
       - id: ruff-format
-        exclude: '^(eos/bridge\.py|eosed/app\.py)$'
+        exclude: '^(eos/bridge\.py|eosed/app\.py|eosed/panel\.py|probes/)'
 
   # A LOCAL hook, not mirrors-mypy. That one runs mypy in an isolated
   # virtualenv built from `additional_dependencies`; vinsynlib is on PyPI now

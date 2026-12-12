@@ -3110,28 +3110,40 @@ class EosedApp(App):
         send = None
         poll = None
         device_id = m.DEFAULT_DEVICE_ID
+        session_result: Optional[str] = None
         if self.bridge is not None and not self.demo:
             device_id = getattr(self.bridge, "device_id", m.DEFAULT_DEVICE_ID)
             out = getattr(self.bridge, "midi_out", None)
             if out is not None:
-                def send(frame: List[int]) -> None:
-                    # Under the same lock as the screen poll. Both share one
-                    # MIDI port and ThrottledOut holds unguarded state (it
-                    # imports no threading at all), so an unlocked keypress
-                    # from the UI thread could land inside a poll's 716ms
-                    # screen transfer -- two writers on one wire. That is a
-                    # good fit for "the keys sometimes do nothing": the poll
-                    # runs every 500ms and a full screen occupies 716ms of it.
+                def send(frame: List[int]) -> bool:
+                    # Both protocols share one MIDI port and ThrottledOut
+                    # holds unguarded state (it imports no threading at all),
+                    # so a keypress must not land inside a poll's 716ms screen
+                    # transfer. It must also never *wait* for the lock on the
+                    # UI thread: a sweep holds it for minutes and updates its
+                    # status through call_from_thread, which needs this thread
+                    # -- waiting here deadlocks the whole app. Refuse honestly
+                    # when the link is busy instead of freezing.
                     #
                     # write=True: a panel press is fire-and-forget with no
                     # reply to pace against, same category as a parameter edit.
-                    with self._bridge_lock:
+                    if not self._bridge_lock.acquire(blocking=False):
+                        return False
+                    try:
                         out.send_message(list(frame), write=True)
+                        return True
+                    finally:
+                        self._bridge_lock.release()
             poll = self._panel_poll
-            self._open_panel_session(device_id)
+            session_result = self._open_panel_session(device_id)
         screen = PanelScreen(allow_write=self.allow_write,
                              device_id=device_id, send=send, poll=poll)
         screen.render_mode = self.panel_render
+        if session_result is not None and getattr(self.bridge, "midi_out", None) is not None:
+            if session_result == "busy":
+                screen.last_status = "panel session could not be opened: link busy"
+            else:
+                screen.last_status = f"panel session could not be opened: {session_result}"
         self.push_screen(screen)
 
     def _require_eos_bridge(self) -> bridge_mod.EosBridge:
@@ -3147,19 +3159,28 @@ class EosedApp(App):
             raise RuntimeError("panel protocol needs live hardware")
         return bridge
 
-    def _open_panel_session(self, device_id: int) -> None:
+    def _open_panel_session(self, device_id: int) -> Optional[str]:
         """Send the §28 session open. The device is silent until it arrives.
 
         Sent even when the panel will only be looked at, because §27 showed
         the device does not echo panel activity at all until a session is
         open -- without this the pane would show nothing and look broken.
+
+        Returns None on success, "busy" when the link is held by another
+        worker, or the exception text. It must not wait for the lock: this
+        runs on the UI thread, and a sweep holding the lock updates its
+        status through call_from_thread, which needs that thread free.
         """
+        if not self._bridge_lock.acquire(blocking=False):
+            return "busy"
         try:
-            with self._bridge_lock:
-                self._require_eos_bridge()._send(
-                    bytes(panel_proto.open_session(device_id)), write=True)
+            self._require_eos_bridge()._send(
+                bytes(panel_proto.open_session(device_id)), write=True)
+            return None
         except Exception as exc:
-            self.set_status(f"panel session could not be opened: {exc}")
+            return str(exc)
+        finally:
+            self._bridge_lock.release()
 
     def _panel_poll(self) -> Optional[lcd_mod.Bitmap]:
         """§33b's refresh policy, over the app's own bridge.
@@ -3173,21 +3194,26 @@ class EosedApp(App):
             return None
         bridge = self._require_eos_bridge()
         device_id = bridge.device_id
+        if not self._bridge_lock.acquire(blocking=False):
+            # A sweep holds the link for minutes; skip this tick and keep the
+            # last frame rather than queueing polls behind it.
+            return None
         try:
-            with self._bridge_lock:
-                reply = list(bridge.send_and_receive(
-                    bytes(panel_proto.update_screen(device_id)), timeout=1.5))
-                decision = lcd_mod.classify_update(reply)
-                if decision == lcd_mod.RefreshDecision.IDLE:
-                    return None
-                if decision == lcd_mod.RefreshDecision.USE:
-                    return lcd_mod.decode_display(reply)
-                full = list(bridge.send_and_receive(
-                    bytes(panel_proto.request_screen(device_id)), timeout=3.0))
+            reply = list(bridge.send_and_receive(
+                bytes(panel_proto.update_screen(device_id)), timeout=1.5))
+            decision = lcd_mod.classify_update(reply)
+            if decision == lcd_mod.RefreshDecision.IDLE:
+                return None
+            if decision == lcd_mod.RefreshDecision.USE:
+                return lcd_mod.decode_display(reply)
+            full = list(bridge.send_and_receive(
+                bytes(panel_proto.request_screen(device_id)), timeout=3.0))
             return lcd_mod.decode_display(full)
         except TimeoutError:
             # Ordinary: the device may be busy. Keep the last frame.
             return None
+        finally:
+            self._bridge_lock.release()
         # Anything else propagates. PanelScreen._poll_failed shows it in the
         # status line, which is the whole point -- a blanket except here hid
         # the reason the pane stayed empty, which is exactly the fault the

@@ -33,6 +33,7 @@ from eosed.app import (
     wrap_blocks,
 )
 from eosed.demo import DemoBridge
+from eosed.panel import PanelScreen
 
 
 async def _wait_for(pilot, predicate, tries: int = 60, step: float = 0.05) -> bool:
@@ -3006,3 +3007,70 @@ async def test_algorithm_edit_opens_the_picker_and_plain_values_do_not():
         assert await _wait_for(pilot, lambda: len(app.screen_stack) > 1)
         assert isinstance(app.screen_stack[-1], EditValueScreen)
         await pilot.press("escape")
+
+
+async def test_front_panel_does_not_deadlock_during_a_sweep():
+    import threading
+    import time
+
+    entered, release = threading.Event(), threading.Event()
+
+    class SlowBridge(DemoBridge):
+        midi_out = object()
+
+        def get_preset_name(self, preset, **kw):
+            if preset == 0:
+                entered.set()
+                release.wait()
+            return super().get_preset_name(preset, **kw)
+
+    app = EosedApp(SlowBridge(), allow_write=True, demo=False)
+    async with app.run_test() as pilot:
+        await _wait_for(pilot, lambda: app.query_one("#presets").row_count)
+
+        app._start_cache_all("structure")
+        assert await asyncio.to_thread(entered.wait, 5.0)
+
+        # Opening/driving the panel must return promptly while the sweep
+        # holds the bridge lock.
+        start = time.monotonic()
+        app.action_front_panel()
+        assert time.monotonic() - start < 1.0
+        assert app.is_running
+        assert isinstance(app.screen, PanelScreen)
+
+        # A key press still works (the screen stays responsive) and the
+        # session open / key frame was not transmitted while the lock was held.
+        # The session-open refusal was recorded before the key press.
+        assert "link busy" in app.screen.last_status
+        await pilot.press("q")
+        await pilot.pause()
+        assert "not sent" in app.screen.last_status
+
+        # The sweep is still cancellable.
+        app._cancel_scan = True
+        release.set()
+        assert await _wait_for(pilot, lambda: not app._scan_active, tries=200, step=0.02)
+
+        # The link is free again afterwards.
+        assert app._bridge_lock.acquire(blocking=False)
+        app._bridge_lock.release()
+
+
+async def test_panel_session_open_failure_keeps_exception_text():
+    class FakeBridge:
+        device_id = 0x05
+
+        def _send(self, data, write=False):
+            raise RuntimeError("boom")
+
+    app = EosedApp(DemoBridge(), allow_write=True, demo=False)
+    app.bridge.midi_out = object()
+    app._require_eos_bridge = FakeBridge
+
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app.action_front_panel()
+        await pilot.pause()
+        assert "boom" in app.screen.last_status
+        assert "link busy" not in app.screen.last_status

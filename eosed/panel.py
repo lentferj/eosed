@@ -537,7 +537,7 @@ class PanelScreen(ModalScreen):
         binding.key for binding in BINDINGS if isinstance(binding, Binding))
 
     def __init__(self, *, allow_write: bool, device_id: int,
-                 send: Optional[Callable[[List[int]], None]] = None,
+                 send: Optional[Callable[[List[int]], Any]] = None,
                  bitmap: Optional[lcd_mod.Bitmap] = None,
                  poll: Optional[Callable[[], Optional[lcd_mod.Bitmap]]] = None):
         super().__init__()
@@ -561,7 +561,10 @@ class PanelScreen(ModalScreen):
         yield Static(render_panel(), id="panel")
 
     def on_mount(self) -> None:
-        self._refresh("panel open — sending disabled")
+        if self.last_status:
+            self._refresh(self.last_status)
+        else:
+            self._refresh("panel open — sending disabled")
         if self._poll is not None:
             self.set_interval(self.POLL_SECONDS, self._tick)
 
@@ -702,7 +705,9 @@ class PanelScreen(ModalScreen):
             self._refresh(f"{label} ({code:#04x}) — not sent, panel is disarmed")
             return
         frames = panel_proto.press(self.device_id, code)
-        self._transmit(frames)
+        if not self._transmit(frames):
+            self._refresh(f"link is busy — {label} ({code:#04x}) not sent")
+            return
         self._refresh(f"{label} ({code:#04x}) sent")
 
     # The most direct mapping available: a wheel for a wheel. Scrolling over
@@ -721,12 +726,25 @@ class PanelScreen(ModalScreen):
         if not self.armed:
             self._refresh(f"wheel {delta:+d} — not sent, panel is disarmed")
             return
-        self._transmit([panel_proto.dial(self.device_id, delta)])
+        if not self._transmit([panel_proto.dial(self.device_id, delta)]):
+            self._refresh(f"link is busy — wheel {delta:+d} not sent")
+            return
         self._refresh(f"wheel {delta:+d} sent")
 
-    def _transmit(self, frames: List[List[int]]) -> None:
-        self.sent_frames.extend(frames)
-        if self._send is None:
-            return
+    def _transmit(self, frames: List[List[int]]) -> bool:
+        # Returns True when every frame was handed off. A send callable that
+        # cannot take the link right now (a sweep holds it) returns False (or
+        # None-as-success for the demo/no-device recorders), and the caller
+        # reports the refusal instead of claiming the key was sent.
         for frame in frames:
-            self._send(frame)
+            if self._send is None:
+                self.sent_frames.append(list(frame))
+                continue
+            try:
+                result = self._send(frame)
+            except Exception:
+                result = False
+            if result is False:
+                return False
+            self.sent_frames.append(list(frame))
+        return True
