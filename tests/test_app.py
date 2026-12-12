@@ -2607,6 +2607,62 @@ async def test_nudge_ignores_rows_that_are_not_parameters():
         assert app._changes == []  # no crash, nothing recorded
 
 
+class _ReadBackFailsBridge(DemoBridge):
+    """Accepts the write, then fails the read-back -- a dropped reply, not a
+    failed write. Flips only once parameter 0 has actually been written."""
+
+    def __init__(self):
+        super().__init__()
+        self.fail_reads = False
+
+    def set_parameter(self, param_id, value):
+        super().set_parameter(param_id, value)
+        if param_id == 0:
+            self.fail_reads = True
+
+    def get_parameters(self, param_ids, *, timeout=None):
+        if self.fail_reads:
+            raise TimeoutError("no reply from device")
+        return super().get_parameters(param_ids, timeout=timeout)
+
+
+async def test_failed_edit_read_back_keeps_the_change_and_invalidates_caches():
+    bridge = _ReadBackFailsBridge()
+    app = EosedApp(bridge, allow_write=True, demo=True)
+    async with app.run_test() as pilot:
+        await _select_preset(pilot, app)
+        assert await _wait_for(pilot, lambda: app._preset_overviews)
+        app._sample_usage_scanned_range = SAMPLE_USAGE_SCAN_RANGE
+
+        await _edit_param(pilot, app, 0, "5")
+        assert await _wait_for(pilot, lambda: len(app._changes) == 1)
+        assert await _wait_for(pilot, lambda: "re-reading" in app.last_status)
+        assert bridge.get_parameter(0) == 5  # the write itself landed
+        assert app._preset_overviews == {}
+        assert app._sample_usage_scanned_range is None
+        change = app._changes[0]
+        assert (change.param_id, change.old, change.new) == (0, 0, 5)
+
+
+async def test_failed_nudge_read_back_keeps_the_change_and_invalidates_caches():
+    bridge = _ReadBackFailsBridge()
+    app = EosedApp(bridge, allow_write=True, demo=True)
+    async with app.run_test() as pilot:
+        await _select_preset(pilot, app)
+        assert await _wait_for(pilot, lambda: app._preset_overviews)
+        params = app.query_one("#params")
+        await _wait_for(pilot, lambda: params.row_count)
+        await pilot.click("#params")
+        params.move_cursor(row=0)
+
+        await pilot.press("+")
+        assert await _wait_for(pilot, lambda: len(app._changes) == 1)
+        assert await _wait_for(pilot, lambda: "re-reading" in app.last_status)
+        assert bridge.get_parameter(0) == 1
+        assert app._preset_overviews == {}
+        assert app._param_ranges == {}
+
+
 async def test_edit_dialog_arrow_keys_step_the_value():
     app = EosedApp(DemoBridge(), allow_write=True, demo=True)
     async with app.run_test() as pilot:

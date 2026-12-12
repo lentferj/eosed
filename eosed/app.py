@@ -2732,12 +2732,24 @@ class EosedApp(App):
                         f"{param.name} already at its {edge} ({current})")
                     return
                 self._live_bridge.set_parameter(param_id, target)
-                values = self._live_bridge.get_parameters(ids)
         except Exception as exc:
+            # Includes a failure of the pre-write read: nothing was written,
+            # so nothing is recorded or invalidated.
             self.call_from_thread(self.set_status, f"error: {exc}")
             return
+        # The write landed. A failed read-back must not discard the fact that
+        # it did -- see _apply_edit for the same split.
         self._invalidate_write_sensitive_caches()
         self.call_from_thread(self._record_nudge, param_id, current, target)
+        try:
+            with self._bridge_lock:
+                values = self._live_bridge.get_parameters(ids)
+        except Exception as exc:
+            self.call_from_thread(
+                self.set_status,
+                f"{param.name} = {p.describe_value(param, target)} (was {current}), "
+                f"but re-reading the pane failed: {exc}")
+            return
         self.call_from_thread(self._show_params, ids, values, self._current_param_label)
         self.call_from_thread(
             self.set_status,
@@ -2945,15 +2957,28 @@ class EosedApp(App):
         try:
             with self._bridge_lock:
                 self._live_bridge.set_parameter(param_id, value)
-                values = self._live_bridge.get_parameters(ids)
         except Exception as exc:
+            # The write itself failed: the device state is unknown or
+            # unchanged, so nothing is recorded.
             self.call_from_thread(self.set_status, f"error: {exc}")
             return
+        # The write landed. Invalidate and record it before the read-back:
+        # a dropped reply from the refresh must not make a successful write
+        # look like it never happened (old_value is known from the dialog,
+        # so 'z' can still undo it).
         self._invalidate_write_sensitive_caches()
         if old_value is not None:
             # Recorded on the UI thread so the header counter and the log
             # stay consistent with each other.
             self.call_from_thread(self._record_change, param_id, old_value, value)
+        try:
+            with self._bridge_lock:
+                values = self._live_bridge.get_parameters(ids)
+        except Exception as exc:
+            self.call_from_thread(
+                self.set_status,
+                f"set id {param_id} = {value}, but re-reading the pane failed: {exc}")
+            return
         self.call_from_thread(self._show_params, ids, values, self._current_param_label)
         self.call_from_thread(self.set_status, f"set id {param_id} = {value}")
 
