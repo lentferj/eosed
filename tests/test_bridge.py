@@ -1319,8 +1319,9 @@ def test_dump_preset_old_trims_padding_to_header_byte_count():
 
 def test_dump_preset_old_handles_eof_in_response_to_a_nak():
     # A device may answer a NAK by ending the transfer rather than resending.
-    # That used to hit OldDumpMessage.decode and raise a bare ValueError out
-    # of a checksum retry, which reads like a codec bug.
+    # The old expectation (returning b"" / a short buffer) was wrong: a dump
+    # that ends before the promised byte count is truncated and must not be
+    # reported as a successful backup.
     good = bytes(range(50))
 
     def handler(frame):
@@ -1335,7 +1336,79 @@ def test_dump_preset_old_handles_eof_in_response_to_a_nak():
         return None
 
     bridge = _bridge_with(handler)
-    assert bridge.dump_preset_old(0) == b""  # ended cleanly, nothing accumulated
+    with pytest.raises(bridge_mod.DumpTruncatedError) as exc:
+        bridge.dump_preset_old(0)
+    assert "promised 200" in str(exc.value)
+    assert "received 0" in str(exc.value)
+
+
+def test_dump_preset_old_raises_on_truncated_dump():
+    # Header promises 10 bytes but the device sends EOF after only 2.
+    def handler(frame):
+        _, command, _ = m.parse_frame(frame)
+        if command == m.Command.PRESET_DUMP_REQUEST:
+            return m.OldDumpHeader(byte_count=10).encode()
+        if command == m.Command.ACK:
+            return [
+                m.OldDumpMessage(packet_number=1, data=b"\x01\x02").encode(),
+                m.EndOfFile().encode(),
+            ]
+        return None
+
+    bridge = _bridge_with(handler)
+    with pytest.raises(bridge_mod.DumpTruncatedError) as exc:
+        bridge.dump_preset_old(7)
+    assert "preset 7" in str(exc.value)
+    assert "promised 10" in str(exc.value)
+    assert "received 2" in str(exc.value)
+
+
+def test_dump_preset_new_raises_on_truncated_dump():
+    def handler(frame):
+        _, command, fpayload = m.parse_frame(frame)
+        if (
+            command == m.Command.PRESET_DUMP
+            and fpayload
+            and fpayload[0] == m.DumpSubCommand.NEW_DUMP_REQUEST
+        ):
+            header = m.NewDumpHeader(
+                preset=9,
+                total_bytes=10,
+                num_global_params=0,
+                num_link_params=0,
+                num_voice_params=0,
+                num_zone_params=0,
+            )
+            return [
+                header.encode(),
+                m.NewDumpMessage(packet_number=1, data=b"\x01\x02").encode(),
+                m.EndOfFile().encode(),
+            ]
+        return None
+
+    bridge = _bridge_with(handler)
+    with pytest.raises(bridge_mod.DumpTruncatedError) as exc:
+        bridge.dump_preset_new(9)
+    assert "preset 9" in str(exc.value)
+    assert "promised 10" in str(exc.value)
+    assert "received 2" in str(exc.value)
+
+
+def test_dump_preset_old_succeeds_when_final_packet_is_smaller_than_max_data():
+    payload = bytes(range(10))  # smaller than MAX_DATA (256)
+
+    def handler(frame):
+        _, command, _ = m.parse_frame(frame)
+        if command == m.Command.PRESET_DUMP_REQUEST:
+            return [
+                m.OldDumpHeader(byte_count=len(payload)).encode(),
+                m.OldDumpMessage(packet_number=0, data=payload).encode(),
+                m.EndOfFile().encode(),
+            ]
+        return None
+
+    bridge = _bridge_with(handler)
+    assert bridge.dump_preset_old(0) == payload
 
 
 def test_dump_preset_old_raises_device_cancelled_when_nak_is_answered_with_cancel():

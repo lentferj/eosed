@@ -105,6 +105,22 @@ def test_demo_dump_missing_preset_exits_nonzero(tmp_path, capsys):
     assert excinfo.value.code != 0
 
 
+def test_dump_truncation_exits_nonzero_and_leaves_no_file(monkeypatch, tmp_path, capsys):
+    output = tmp_path / "out.bin"
+
+    def boom(self, preset, **kwargs):
+        raise bridge_mod.DumpTruncatedError(
+            "preset 0 dump ended early: promised 10 bytes, received 2"
+        )
+
+    monkeypatch.setattr(cli.DemoBridge, "dump_preset_old", boom)
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["--demo", "dump", "0", str(output)])
+    assert excinfo.value.code != 0
+    assert "error:" in str(excinfo.value.code)
+    assert not output.exists()
+
+
 def test_ports_lists_something(capsys):
     # 'ports' never touches --demo (it just enumerates real MIDI ports, the
     # same as k2kremote's convention); it must not raise even on a host with

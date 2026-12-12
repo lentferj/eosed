@@ -501,6 +501,10 @@ class DumpChecksumError(Exception):
     """A dump data packet's checksum did not match its data after retries."""
 
 
+class DumpTruncatedError(RuntimeError):
+    """A dump ended before the header's promised byte count was received."""
+
+
 class EosBridge:
     """A MIDI connection to an EOS device, plus the editor-protocol operations.
 
@@ -1075,6 +1079,10 @@ class EosBridge:
             frame = self._receive(timeout)
             _, command, _ = m.parse_frame(frame)
             if command == m.Command.EOF:
+                if len(data) < header.byte_count:
+                    raise DumpTruncatedError(
+                        f"preset {preset} dump ended early: "
+                        f"promised {header.byte_count} bytes, received {len(data)}")
                 break
             message = m.OldDumpMessage.decode(frame)
             if not message.verify():
@@ -1089,7 +1097,9 @@ class EosBridge:
                     # the transfer".
                     _, retry_command, _ = m.parse_frame(frame)
                     if retry_command == m.Command.EOF:
-                        return bytes(data[:header.byte_count])
+                        raise DumpTruncatedError(
+                            f"preset {preset} dump ended early after NAK: "
+                            f"promised {header.byte_count} bytes, received {len(data)}")
                     if retry_command == m.Command.CANCEL:
                         raise DeviceCancelled(
                             f"device cancelled the dump of preset {preset} after a NAK")
@@ -1134,6 +1144,10 @@ class EosBridge:
             frame = self._receive(timeout)
             _, command, _ = m.parse_frame(frame)
             if command == m.Command.EOF:
+                if len(data) < header.total_bytes:
+                    raise DumpTruncatedError(
+                        f"preset {header.preset} dump ended early: "
+                        f"promised {header.total_bytes} bytes, received {len(data)}")
                 break
             message = m.NewDumpMessage.decode(frame)
             if not message.verify():
@@ -1145,7 +1159,9 @@ class EosBridge:
                     # in response to a NAK instead of resending.
                     _, retry_command, _ = m.parse_frame(frame)
                     if retry_command == m.Command.EOF:
-                        return header, bytes(data[:header.total_bytes])
+                        raise DumpTruncatedError(
+                            f"preset {header.preset} dump ended early after NAK: "
+                            f"promised {header.total_bytes} bytes, received {len(data)}")
                     if retry_command == m.Command.CANCEL:
                         raise DeviceCancelled(
                             f"device cancelled the dump of preset {preset} after a NAK")

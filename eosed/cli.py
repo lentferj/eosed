@@ -344,7 +344,12 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         _COMMANDS[args.command](args, bridge)
-    except (LookupError, TimeoutError, ValueError) as exc:  # KeyError is a LookupError
+    except (
+        LookupError,
+        TimeoutError,
+        ValueError,
+        bridge_mod.DumpTruncatedError,
+    ) as exc:  # KeyError is a LookupError
         sys.exit(f"error: {exc}")
     finally:
         bridge.close()
