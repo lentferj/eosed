@@ -2155,7 +2155,8 @@ class EosedApp(App):
         result = self._run_full_sweep("structure")
         matches = result["sample_index"].get(sample, [])
         if result["cancelled"]:
-            note = f" (cancelled at preset {result['stopped_at']}, partial)"
+            stopped = "aborted" if result.get("aborted") else "cancelled"
+            note = f" ({stopped} at preset {result['stopped_at']}, partial)"
         else:
             self._promote_sweep_result(result)
             note = self._sweep_note(result)
@@ -2227,7 +2228,8 @@ class EosedApp(App):
             # note says so outright and the result is not promoted into the
             # caches (the same "no way to tell 'not found' from 'not
             # reached'" reasoning 'u' already applies).
-            note = (f" (cancelled at preset {result['stopped_at']} — partial, "
+            stopped = "aborted" if result.get("aborted") else "cancelled"
+            note = (f" ({stopped} at preset {result['stopped_at']} — partial, "
                     f"not a clean bill of health)")
         else:
             self._promote_sweep_result(result)
@@ -2347,9 +2349,10 @@ class EosedApp(App):
     def _start_cache_all(self, depth: str) -> None:
         result = self._run_full_sweep(depth)
         if result["cancelled"]:
+            stopped = "aborted" if result.get("aborted") else "cancelled"
             self.call_from_thread(
                 self.set_status,
-                f"cache-all cancelled at preset {result['stopped_at']}, nothing cached")
+                f"cache-all {stopped} at preset {result['stopped_at']}, nothing cached")
             return
         self._promote_sweep_result(result)
         note = self._sweep_note(result)
@@ -2475,6 +2478,9 @@ class EosedApp(App):
         # used to leave these unbound, so the `return` at the end raised
         # UnboundLocalError and buried whatever the real failure was.
         cancelled = False
+        # Distinguishes a transport abort from a user cancellation: both
+        # stop the sweep, but only the latter was asked for.
+        aborted = False
         sample_names: Dict[int, str] = {}
         sample_stopped_early = False
         sample_stopped_at = SAMPLE_USAGE_SCAN_RANGE.start
@@ -2497,6 +2503,7 @@ class EosedApp(App):
                         # line, since neither caller wraps this method.
                         self.call_from_thread(self.set_status, f"scan aborted at preset {preset}: {exc}")
                         cancelled = True
+                        aborted = True
                         break
                     # Name lookup and the voice walk are independent signals
                     # (see docs/RESOLUTION_NOTES.md §12) — kept in separate
@@ -2566,7 +2573,11 @@ class EosedApp(App):
                                 stopped_early = True
                                 break
 
-                cancelled = self._cancel_scan
+                # OR, never plain assignment: a transport abort above already
+                # set cancelled, and _cancel_scan is normally False -- an
+                # assignment here reported a failed sweep as completed, and
+                # the callers then promoted its partial caches.
+                cancelled = cancelled or self._cancel_scan
                 if not cancelled:
                     # A per-sample loop (not catalog_samples, which has no
                     # early-stop hook of its own) so this honors the same
@@ -2615,8 +2626,9 @@ class EosedApp(App):
         finally:
             self._scan_active = False
         return {
-            "depth": depth, "cancelled": cancelled, "stopped_early": stopped_early,
-            "stopped_at": stopped_at, "gap": gap, "preset_names": preset_names,
+            "depth": depth, "cancelled": cancelled, "aborted": aborted,
+            "stopped_early": stopped_early, "stopped_at": stopped_at,
+            "gap": gap, "preset_names": preset_names,
             "sample_names": sample_names, "overviews": overviews, "sample_index": sample_index,
             "sample_stopped_early": sample_stopped_early, "sample_stopped_at": sample_stopped_at,
             "voice_details": voice_details,

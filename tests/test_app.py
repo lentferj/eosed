@@ -786,6 +786,39 @@ async def test_cancelling_cache_all_promotes_nothing():
         assert app._sample_usage_scanned_range is None
 
 
+async def test_sweep_transport_failure_is_not_promoted_as_a_completed_sweep(
+    monkeypatch,
+):
+    # A failed PRESET_SELECT write aborts the sweep. That must not be
+    # overwritten by the (normally False) user-cancel flag at the end of the
+    # walk, or the partial result gets promoted as authoritative.
+    class FailingBridge(DemoBridge):
+        def set_parameter(self, param_id, value):
+            if param_id == p.lookup("PRESET_SELECT").id and value == 1:
+                raise TimeoutError("no reply from device")
+            super().set_parameter(param_id, value)
+
+    monkeypatch.setattr("eosed.app.SAMPLE_USAGE_SCAN_RANGE", range(0, 3))
+    app = EosedApp(FailingBridge(), allow_write=True, demo=True)
+    async with app.run_test() as pilot:
+        await _wait_for(pilot, lambda: app.query_one("#presets").row_count)
+
+        result = await asyncio.to_thread(app._run_full_sweep, "structure")
+        assert result["cancelled"] is True
+        assert result["aborted"] is True
+        assert result["stopped_at"] == 1
+        assert set(result["overviews"]) == {0}
+
+        app._preset_overviews = {}
+        app._sample_usage_index = {}
+        app._sample_usage_scanned_range = None
+        app._start_cache_all("structure")
+        assert await _wait_for(pilot, lambda: "cache-all aborted" in app.last_status)
+        assert app._preset_overviews == {}
+        assert app._sample_usage_index == {}
+        assert app._sample_usage_scanned_range is None
+
+
 async def test_cache_all_on_startup_configurable_via_config_toml(tmp_path):
     config_path = str(tmp_path / "config.toml")
     (tmp_path / "config.toml").write_text('cache_all_on_startup = true\ncache_depth = "names"\n')
