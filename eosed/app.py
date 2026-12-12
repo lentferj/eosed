@@ -84,7 +84,7 @@ from eosed.panel import PanelScreen
 from vinsynlib.cli import add_common_arguments, make_parser, validate_common
 from vinsynlib.keys import legend_from_bindings
 from vinsynlib.keys import wrap_blocks as _wrap_blocks
-from vinsynlib.ui.hints import MORE as _LEGEND_MORE
+from vinsynlib.ui.hints import KeyHints as _FamilyKeyHints
 
 # The preset page size is not a fixed constant: it's recomputed from how many
 # rows the presets pane can actually show, so a taller terminal displays more
@@ -938,8 +938,9 @@ class KeyHints(Static):
     MAX_LINES = 4
 
     #: Pointer to the full list, from the family's widget so the text is not
-    #: a second copy.
-    MORE = _LEGEND_MORE
+    #: a second copy. 0.6.0 keeps it on ``KeyHints``; the module-level alias
+    #: that older releases exported is gone.
+    MORE = _FamilyKeyHints.MORE
 
     DEFAULT_CSS = "KeyHints { height: auto; }"
 
