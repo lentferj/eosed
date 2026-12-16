@@ -28,3 +28,7 @@ dist/
 bench/
 .coverage
 coverage.xml
+
+# Local AI assistant instructions and orchestration files.
+/docs/GLM_ENSONIQ_DISC_FORMAT.md
+/docs/GLM_ENSONIQ_LOADER_TRACE.md
