@@ -44,10 +44,12 @@ jobs:
         # written beside it rather than needing rediscovery.
         os: [ubuntu-latest]
         python-version: ["3.11", "3.12", "3.13"]
+        # GitHub's arm64 macOS pool is capacity-constrained and cancels
+        # queued jobs without running them; use the Intel macOS runner.
         include:
-          - os: macos-latest
+          - os: macos-26-intel
             python-version: "3.11"
-          - os: macos-latest
+          - os: macos-26-intel
             python-version: "3.13"
           - os: windows-latest
             python-version: "3.11"
